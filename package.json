@@ -1,0 +1,21 @@
+{
+  "name": "ludo-railway-backend",
+  "version": "1.0.0",
+  "description": "Production-ready real-time server-authoritative Ludo multiplayer backend with Socket.IO and Admin Live Monitor for Railway.app",
+  "main": "server.js",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test_simulation.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "socket.io": "^4.8.1"
+  },
+  "devDependencies": {
+    "socket.io-client": "^4.8.1"
+  }
+}
