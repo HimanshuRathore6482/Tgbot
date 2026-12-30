@@ -1,33 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-ALONE CODEXS — OWNER @AloneCodexs (FINAL)
-- Banner: fixed random RGB color per run (different from menu)
-- Menu: fixed random RGB color per run (different from banner)
-- Each STEP: different fixed color per run
-  REGISTER=red, MAJORLOGIN=green, LOGINDATA=cyan, BIO=yellow, EQUIP=magenta
-- Password: 64-char UPPERCASE hex (0-9 A-F)
-- accounts/Accounts-{region}.json -> uid, password, account_id, nickname, created_at, region
-- equipped/Equipped-{region}.json -> full details
+ALONE CODEXS — WEB VERSION (Flask)
+Original: gen.py (CLI) -> Converted to Web (2 files only)
+Owner: @AloneCodexs
 """
-
-import os
-import sys
-import re
-import json
-import time
-import uuid
-import hmac
-import socket
-import base64
-import random
-import string
-import hashlib
-import ipaddress
-import threading
-import traceback
+import os, sys, re, json, time, uuid, hmac, socket, base64, random, string
+import hashlib, ipaddress, threading, traceback, queue
 from datetime import datetime
 from typing import Dict, Optional, List, Any, Tuple
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+from flask import Flask, render_template_string, request, jsonify, Response
 
 import requests
 import urllib3
@@ -41,214 +24,21 @@ try:
 except Exception:
     pass
 
-# ==================== MULTI-COLOR ENGINE ====================
-# Har run pe DIFFERENT colors pick hote hain — banner, menu, aur har step ka apna color.
-def _rand_rgb():
-    return random.randint(0, 255), random.randint(0, 255), random.randint(0, 255)
-
-
-def _fg(rgb):
-    return f"\033[38;2;{rgb[0]};{rgb[1]};{rgb[2]}m"
-
-
-def _bright(rgb, add=60):
-    return (min(255, rgb[0] + add), min(255, rgb[1] + add), min(255, rgb[2] + add))
-
-
-# Distinct random colors per run
-BANNER_RGB = _rand_rgb()
-MENU_RGB = _rand_rgb()
-# Per-step colors (ensure visually distinct from banner/menu)
-STEP_COLORS = {
-    "REGISTER":   _rand_rgb(),
-    "MAJORLOGIN": _rand_rgb(),
-    "LOGINDATA":  _rand_rgb(),
-    "BIO":        _rand_rgb(),
-    "EQUIP":      _rand_rgb(),
-    "OK":         (0, 255, 120),      # green-ish for success
-    "ERROR":      (255, 80, 80),      # red-ish for errors
-    "SUMMARY":    _rand_rgb(),
-    "BANNER":     BANNER_RGB,
-    "MENU":       MENU_RGB,
-}
-
-
-class Colors:
-    RESET = "\033[0m"
-    BOLD  = "\033[1m"
-    DIM   = "\033[2m"
-
-    # Fixed per-role colors
-    BANNER   = _fg(BANNER_RGB)
-    BANNER_B = _fg(_bright(BANNER_RGB))
-    MENU     = _fg(MENU_RGB)
-    MENU_B   = _fg(_bright(MENU_RGB))
-
-    # Step colors
-    STEP = {k: _fg(v) for k, v in STEP_COLORS.items()}
-    STEP_B = {k: _fg(_bright(v)) for k, v in STEP_COLORS.items()}
-
-
-# ==================== PRINT HELPERS ====================
-def cprint(msg, color=None):
-    c = color or Colors.MENU
-    print(f"{c}{msg}{Colors.RESET}", flush=True)
-
-
-def cbprint(msg, color=None):
-    c = color or Colors.MENU_B
-    print(f"{c}{Colors.BOLD}{msg}{Colors.RESET}", flush=True)
-
-
-def print_success(msg):
-    c = Colors.STEP_B["OK"]
-    print(f"{c}{Colors.BOLD}✅ {msg}{Colors.RESET}", flush=True)
-
-
-def print_error(msg):
-    c = Colors.STEP_B["ERROR"]
-    print(f"{c}{Colors.BOLD}❌ {msg}{Colors.RESET}", flush=True)
-
-
-def print_warning(msg):
-    for ig in ["429", "503", "Too Many Requests", "Service Temporarily"]:
-        if ig in msg:
-            return
-    c = Colors.STEP_B["BIO"]
-    print(f"{c}{Colors.BOLD}⚠️ {msg}{Colors.RESET}", flush=True)
-
-
-def print_step_live(step, msg):
-    """Har step ka apna different color."""
-    c = Colors.STEP_B.get(step, Colors.MENU_B)
-    print(f"{c}{Colors.BOLD}[LIVE] [{step}] {msg}{Colors.RESET}", flush=True)
-
-
 # ==================== PATHS ====================
-CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
-ALONE_ROOT = os.path.join(CURRENT_DIR, "AloneCodexs-GEN")
-_OLD_ROOT = os.path.join(CURRENT_DIR, "STAR-GEN")
-# Purana STAR-GEN folder mile aur naya AloneCodexs-GEN na ho, to accounts wahin se naye folder mein le aao
-if os.path.isdir(_OLD_ROOT) and not os.path.exists(ALONE_ROOT):
-    try: os.rename(_OLD_ROOT, ALONE_ROOT)
-    except OSError: pass
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ALONE_ROOT = os.path.join(BASE_DIR, "AloneCodexs-GEN")
 ACCOUNTS_DIR = os.path.join(ALONE_ROOT, "accounts")
 EQUIPPED_DIR = os.path.join(ALONE_ROOT, "equipped")
 DEVICES_FILE = os.path.join(ALONE_ROOT, "devices.json")
-
 for _d in (ALONE_ROOT, ACCOUNTS_DIR, EQUIPPED_DIR):
     os.makedirs(_d, exist_ok=True)
 
 _FILE_LOCK = threading.Lock()
-_PRINT_LOCK = threading.Lock()
 REQ_TIMEOUT = (5, 10)
-
-# ==================== BANNER / MENU ====================
-def clear_screen():
-    os.system('cls' if os.name == 'nt' else 'clear')
-
-
-def display_banner():
-    """Banner ka apna fixed color (different from menu)."""
-    C = Colors.BANNER
-    CB = Colors.BANNER_B
-    R = Colors.RESET
-    B = Colors.BOLD
-
-    logo = f"""
-{C}{B}
-   █████╗ ██╗      ██████╗ ███╗   ██╗███████╗
-  ██╔══██╗██║     ██╔═══██╗████╗  ██║██╔════╝
-  ███████║██║     ██║   ██║██╔██╗ ██║█████╗
-  ██╔══██║██║     ██║   ██║██║╚██╗██║██╔══╝
-  ██║  ██║███████╗╚██████╔╝██║ ╚████║███████╗
-  ╚═╝  ╚═╝╚══════╝ ╚═════╝ ╚═╝  ╚═══╝╚══════╝
-  
-
-   ██████╗ ██████╗ ██████╗ ███████╗██╗  ██╗███████╗
-  ██╔════╝██╔═══██╗██╔══██╗██╔════╝╚██╗██╔╝██╔════╝
-  ██║     ██║   ██║██║  ██║█████╗   ╚███╔╝ ███████╗
-  ██║     ██║   ██║██║  ██║██╔══╝   ██╔██╗ ╚════██║
-  ╚██████╗╚██████╔╝██████╔╝███████╗██╔╝ ██╗███████║
-   ╚═════╝ ╚═════╝ ╚═════╝ ╚══════╝╚═╝  ╚═╝╚══════╝
-  
-{R}"""
-    print(logo)
-    print(f"{CB}{B}      ★ ALONE CODEXS GUEST GENERATOR ★{R}")
-    print(f"{C}{B}     TELEGRAM : @AloneCodexs{R}")
-    print(f"{C}{B}     OWNER : @AloneCodexs\n", flush=True)
-
-
-def print_menu():
-    """Menu ka apna fixed color (different from banner)."""
-    C = Colors.MENU
-    CB = Colors.MENU_B
-    R = Colors.RESET
-    B = Colors.BOLD
-
-    print(f"\n{C}{B}╔══════════════════════════════════════════════════════════════╗{R}")
-    print(f"{C}{B}║{R}   {CB}{B}★  ALONE CODEXS  MAIN MENU  ★{R}   {C}{B}║{R}")
-    print(f"{C}{B}╠══════════════════════════════════════════════════════════════╣{R}")
-    print(f"{C}║{R}   {CB}[1]{R}  {B}{C}GENERATE ACCOUNTS{R}                 {C}║{R}")
-    print(f"{C}║{R}   {CB}[2]{R}  {B}{C}VIEW SAVED ACCOUNTS{R}              {C}║{R}")
-    print(f"{C}║{R}   {CB}[0]{R}  {B}{C}EXIT{R}                             {C}║{R}")
-    print(f"{C}{B}╚══════════════════════════════════════════════════════════════╝{R}", flush=True)
-
-
-def print_prompt(msg):
-    return input(f"{Colors.MENU_B}{Colors.BOLD}{msg}{Colors.RESET} ")
-
-
-def print_success_box(acc, cnt, total):
-    C = Colors.STEP_B["OK"]
-    CB = _fg(_bright(STEP_COLORS["OK"]))
-    R = Colors.RESET
-    B = Colors.BOLD
-    print(f"\n{C}{B}╔════════════════════════════════════════╗{R}")
-    print(f"{C}{B}║ ✅ #{cnt}/{total}{R}")
-    print(f"{C}{B}╠════════════════════════════════════════╣{R}")
-    print(f"{C}║ 📌 UID  : {CB}{acc.get('uid','N/A')}{R}")
-    print(f"{C}║ 🔑 PASS : {CB}{acc.get('password','N/A')}{R}")
-    print(f"{C}║ 👤 NAME : {CB}{acc.get('name','N/A')}{R}")
-    print(f"{C}║ 🎮 ID   : {CB}{acc.get('account_id','N/A')}{R}")
-    print(f"{C}║ 🌍 REG  : {CB}{acc.get('region','N/A')}{R}")
-    print(f"{C}║ 🧪 LEVEL: {CB}{acc.get('level','N/A')}{R}")
-    print(f"{C}{B}╚════════════════════════════════════════╝{R}", flush=True)
-
-
-def print_fail_box(uid, step, error):
-    C = Colors.STEP_B["ERROR"]
-    CB = _fg(_bright(STEP_COLORS["ERROR"]))
-    R = Colors.RESET
-    B = Colors.BOLD
-    print(f"\n{C}{B}╔════════════════════════════════════════╗{R}")
-    print(f"{C}{B}║ ❌ FAILED{R}")
-    print(f"{C}{B}╠════════════════════════════════════════╣{R}")
-    print(f"{C}║ 📌 UID  : {CB}{uid}{R}")
-    print(f"{C}║ 🔴 STEP : {CB}{step}{R}")
-    print(f"{C}║ 💬 ERR  : {CB}{error}{R}")
-    print(f"{C}{B}╚════════════════════════════════════════╝{R}", flush=True)
-
-
-def print_summary(generated, elapsed, folder):
-    C = Colors.STEP_B["SUMMARY"]
-    CB = _fg(_bright(STEP_COLORS["SUMMARY"]))
-    R = Colors.RESET
-    B = Colors.BOLD
-    speed = generated / elapsed if elapsed > 0 else 0
-    print(f"\n{C}{B}{'='*60}{R}")
-    print(f"{C}{B}📊 SUMMARY{R}")
-    print(f"{C}{B}{'='*60}{R}")
-    print(f"{C}✅ Generated: {CB}{generated}{R}")
-    print(f"{C}⏱  Time:      {CB}{elapsed}s{R}")
-    print(f"{C}⚡ Speed:     {CB}{speed:.2f}/s{R}")
-    print(f"{C}📁 Saved:     {CB}{folder}{R}", flush=True)
-
+MAX_RETRIES = 3
 
 # ==================== CONFIG ====================
 class Config:
-    ACCOUNTS_FILE = os.path.join(ALONE_ROOT, "accounts.json")
-    DEVICES_FILE = DEVICES_FILE
     API_KEY = "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3"
     APP_ID = 100067
     API_BASE = "https://100067.connect.garena.com"
@@ -261,7 +51,6 @@ class Config:
     CLIENT_VERSION = "1.135.3"
     CLIENT_VERSION_CODE = "2019118645"
     RELEASE_VERSION = "OB56"
-    GAME_VERSION = "1.135.2"
     UNITY_VERSION = "2018.4.12f1"
     UNITY_UA = f"UnityPlayer/{UNITY_VERSION} (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
     EQUIP_UNITY_VERSION = "2022.3.47f1"
@@ -283,7 +72,6 @@ class Config:
     AVATAR_ID = 902000030
     CHARACTER_ID = 102000037
 
-
 BRAND_NAME = Config.BRAND
 API_KEY = Config.API_KEY
 APP_ID = Config.APP_ID
@@ -296,8 +84,6 @@ CLIENT_VERSION = Config.CLIENT_VERSION
 CLIENT_VERSION_CODE = Config.CLIENT_VERSION_CODE
 UNITY_VERSION = Config.UNITY_VERSION
 RELEASE_VERSION = Config.RELEASE_VERSION
-WORKER_COUNT = 4
-MAX_RETRIES = 3
 
 # ==================== CONSTANTS ====================
 DEVICES = [
@@ -309,7 +95,6 @@ DEVICES = [
     ("OnePlus CPH2411", "Android OS 13 / API-33 (TP1A.220624.014)", "Adreno (TM) 730", "OpenGL ES 3.2"),
     ("Poco M4 Pro 5G", "Android OS 12 / API-31 (SP1A.210812.016)", "Mali-G57 MC2", "OpenGL ES 3.2"),
 ]
-
 MIDX_MODELS = ["SM-S918B", "SM-S908B", "SM-S928B", "SM-S921B", "SM-S911B",
                "OnePlus 11", "OnePlus 10 Pro", "Pixel 7 Pro", "Pixel 7", "iQOO 11"]
 
@@ -408,18 +193,15 @@ REGION_IP_CIDRS = {
     "SG": ["116.12.0.0/14", "118.189.0.0/16", "119.56.0.0/16"],
 }
 
-
 def region_group(region):
     reg = str(region or "").upper()
     if reg in ("IND", "IN"): return "IND"
     if reg in AMERICA_REGIONS: return "AMERICA"
     return "OTHERS"
 
-
 def region_urls(region): return REGION_URLS[region_group(region)]
 def region_server(region): return region_urls(region)["server"].rstrip("/")
 def region_client(region): return region_urls(region)["client"].rstrip("/")
-
 
 def region_client_ip(region):
     reg = str(region or "IND").upper()
@@ -432,14 +214,12 @@ def region_client_ip(region):
     except Exception:
         return "27.59.76.116"
 
-
 def apply_ip_headers(headers, client_ip):
     if not client_ip or not SPOOF_IP_HEADERS: return headers
     headers["X-Forwarded-For"] = client_ip
     headers["X-Real-IP"] = client_ip
     headers["Client-IP"] = client_ip
     return headers
-
 
 # ==================== PACING ====================
 _REG_GATE_LOCK = threading.Lock()
@@ -449,7 +229,6 @@ _THROTTLE_N = 0
 _THROTTLE_LOCK = threading.Lock()
 _WORKING_LOGIN_PROFILE = {}
 _PROFILE_LOCK = threading.Lock()
-
 
 def _register_gate():
     global _REG_LAST_TS
@@ -461,7 +240,6 @@ def _register_gate():
                 _REG_LAST_TS = now; return
         time.sleep(min(wait, 0.25))
 
-
 def _throttle_pause(err):
     global _THROTTLE_N
     txt = str(err)
@@ -470,19 +248,15 @@ def _throttle_pause(err):
         _THROTTLE_N += 1; n = _THROTTLE_N
     return min(2.0 * (2 ** (n - 1)), 10.0)
 
-
 def _throttle_clear():
     global _THROTTLE_N
     with _THROTTLE_LOCK: _THROTTLE_N = 0
 
-
 # ==================== CRYPTO & PROTOBUF ====================
 def sign(payload): return hmac.new(API_KEY.encode(), payload.encode(), hashlib.sha256).hexdigest()
 
-
 def aes_encrypt(plain, key=None, iv=None):
     return AES.new(key or REGISTER_AES_KEY, AES.MODE_CBC, iv or REGISTER_AES_IV).encrypt(pad(plain, AES.block_size))
-
 
 def encode_varint(n):
     if n < 0: n &= (1 << 64) - 1
@@ -493,7 +267,6 @@ def encode_varint(n):
         else: res.append(b); break
     return bytes(res)
 
-
 def decode_varint(data, offset):
     result = 0; shift = 0
     while offset < len(data):
@@ -503,7 +276,6 @@ def decode_varint(data, offset):
         shift += 7
         if shift > 64: return None, offset
     return None, offset
-
 
 def create_proto(fields):
     buf = bytearray()
@@ -525,14 +297,11 @@ def create_proto(fields):
             buf.extend(encode_varint((fn << 3) | 2)); buf.extend(encode_varint(len(sub))); buf.extend(sub)
     return bytes(buf)
 
-
 def _xor_open_id(open_id):
     b = open_id.encode("utf-8")
     return bytes(x ^ KEYSTREAM[i % len(KEYSTREAM)] for i, x in enumerate(b))
 
-
 field14 = _xor_open_id
-
 
 def _read_varint(data, pos):
     result = 0; shift = 0
@@ -542,7 +311,6 @@ def _read_varint(data, pos):
         if not (bv & 0x80): break
         shift += 7
     return result, pos
-
 
 def _parse_proto_try(raw):
     if not raw: return None
@@ -576,7 +344,6 @@ def _parse_proto_try(raw):
     except Exception:
         return None
 
-
 def _aes_decrypt(d, key=None, iv=None):
     if not d or len(d) % 16 != 0: return d
     try:
@@ -584,7 +351,6 @@ def _aes_decrypt(d, key=None, iv=None):
         try: return unpad(raw, AES.block_size)
         except ValueError: return raw
     except Exception: return d
-
 
 def decode_response_proto(raw):
     if not raw: return None
@@ -601,20 +367,15 @@ def decode_response_proto(raw):
                 if cand: return cand
     return None
 
-
-# ==================== 64-CHAR UPPERCASE HEX PASSWORD ====================
 def generate_64hex_password():
     return "".join(random.choice("0123456789ABCDEF") for _ in range(64))
-
 
 def generate_random_name(prefix="ALONE"):
     clean_pfx = (prefix or "ALONE").strip().rstrip("_")
     chars = string.ascii_uppercase + string.digits
     return f"{clean_pfx}_{''.join(random.choices(chars, k=5))}"
 
-
 def _lang_for(region): return Config.REGION_LANG.get(str(region or "BD").upper(), "en")
-
 
 def ua(region="BD"):
     reg = str(region or "BD").upper(); lang = _lang_for(reg)
@@ -622,10 +383,8 @@ def ua(region="BD"):
     ver = random.choice(["11", "12", "13", "14"])
     return f"GarenaMSDK/4.0.44({model} ;Android {ver};{lang};{reg};app {APP_VERSION} {CLIENT_VERSION_CODE};)"
 
-
 def _make_session():
     s = requests.Session(); s.verify = False; return s
-
 
 def _clean_base_url(url):
     base = str(url or "").strip().rstrip("/")
@@ -633,7 +392,6 @@ def _clean_base_url(url):
         if base.endswith(suffix): base = base[:-len(suffix)]; break
     if base and "://" not in base: base = f"https://{base}"
     return base
-
 
 def _save_device_entry(uid_key, device_id, client_ip, dev_tuple=None):
     model, sys_sw, gpu_r, gpu_v = dev_tuple or random.choice(DEVICES)
@@ -653,18 +411,13 @@ def _save_device_entry(uid_key, device_id, client_ip, dev_tuple=None):
             os.replace(tmp, DEVICES_FILE)
         except Exception: pass
 
-
-# ==================== SAVE LOGIC (with REGION field) ====================
 def _region_file(base_dir, region, prefix="Accounts"):
     return os.path.join(base_dir, f"{prefix}-{str(region or 'BD').upper()}.json")
-
 
 def save_account_split(data):
     region = str(data.get("region") or "BD").upper()
     acc_path = _region_file(ACCOUNTS_DIR, region, "Accounts")
     eqp_path = _region_file(EQUIPPED_DIR, region, "Equipped")
-
-    # ✅ REGION field added to saved accounts
     acc_record = {
         "uid": str(data.get("uid")),
         "password": data.get("password"),
@@ -674,7 +427,6 @@ def save_account_split(data):
         "created_at": data.get("created_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
     eqp_record = dict(data); eqp_record["region"] = region
-
     with _FILE_LOCK:
         for path, rec, key in ((acc_path, acc_record, "uid"), (eqp_path, eqp_record, "uid")):
             existing = []
@@ -695,7 +447,6 @@ def save_account_split(data):
                     json.dump(existing, f, indent=2, ensure_ascii=False)
                 os.replace(tmp, path)
             except Exception: pass
-
 
 # ==================== OB56 MAJORLOGIN PROFILES ====================
 def _build_login_fields_for_profile(profile, open_id, auth_token, lang, region, client_ip, device_id, login_data=False):
@@ -780,7 +531,6 @@ def _build_login_fields_for_profile(profile, open_id, auth_token, lang, region, 
         return aes_encrypt(create_proto(fields), REGISTER_AES_KEY, REGISTER_AES_IV)
     return None
 
-
 # ==================== REGISTRATION & LOGIN ====================
 REG_HEADERS = {"Connection": "Keep-Alive", "Accept": "application/json", "Accept-Encoding": "gzip",
                "Content-Type": "application/json; charset=utf-8", "Host": "100067.connect.garena.com"}
@@ -788,7 +538,6 @@ MAJOR_HEADERS = {"User-Agent": Config.UNITY_UA, "Accept": "*/*", "Accept-Encodin
                  "X-GA-SV": "1789535859", "Authorization": "Bearer ", "X-GA": "v1 1",
                  "ReleaseVersion": RELEASE_VERSION, "Content-Type": "application/x-www-form-urlencoded",
                  "X-Unity-Version": UNITY_VERSION}
-
 
 def _oauth_post(session, path, headers, data):
     last_exc = None
@@ -799,7 +548,6 @@ def _oauth_post(session, path, headers, data):
         except Exception as e:
             last_exc = e; time.sleep(0.2)
     raise last_exc
-
 
 def _register_global_direct(reg, password, name):
     reg = str(reg or "BD").upper()
@@ -817,9 +565,7 @@ def _register_global_direct(reg, password, name):
         j = r.json()
         if j.get("code") != 0: raise RuntimeError(f"guest:register api_{j.get('code')}")
         uid = str(j["data"]["uid"])
-
         time.sleep(random.uniform(0.1, 0.25))
-
         hx = "0123456789abcdef"
         device_id = ("02-" + "".join(random.choice(hx) for _ in range(8)) + "-" +
                      "".join(random.choice(hx) for _ in range(4)) + "-" +
@@ -836,17 +582,13 @@ def _register_global_direct(reg, password, name):
         j = r.json()
         if j.get("code") != 0: raise RuntimeError(f"token:grant api_{j.get('code')}")
         access_token = j["data"]["access_token"]; open_id = j["data"]["open_id"]
-
         time.sleep(random.uniform(0.1, 0.25))
-
         proto = create_proto({1: name, 2: access_token, 3: open_id, 4: device_id,
                               5: 102000007, 6: 4, 7: 1, 9: "guest", 13: 1,
                               14: field14(open_id), 15: lang, 16: 1, 22: FIELD_22})
-
         reg_servers = []
         for s_url in (region_server(ip_reg), region_urls(ip_reg).get("fallback_server", "").rstrip("/")):
             if s_url and s_url not in reg_servers: reg_servers.append(s_url)
-
         r = None; used_mbase = reg_servers[0]; last_reg_err = "MajorRegister failed"
         for mbase in reg_servers:
             mh = dict(MAJOR_HEADERS); mh["Host"] = mbase.split("//", 1)[-1].split("/", 1)[0]
@@ -862,9 +604,7 @@ def _register_global_direct(reg, password, name):
                 last_reg_err = f"MajorRegister[{mbase}] HTTP {resp_try.status_code}: {body_text}"
             except RuntimeError: raise
             except Exception as e: last_reg_err = f"MajorRegister[{mbase}] exc: {e}"
-
         if r is None: raise RuntimeError(last_reg_err)
-
         assigned = None; reg_acc_id = None; resp = r.content or b""
         parsed_r1 = decode_response_proto(resp)
         if isinstance(parsed_r1, dict):
@@ -872,7 +612,6 @@ def _register_global_direct(reg, password, name):
             if isinstance(parsed_r1.get(9), str) and parsed_r1.get(9): assigned = parsed_r1[9]
         if not assigned and resp[:1] == b"\x4a" and len(resp) >= 2:
             n = resp[1]; assigned = resp[2:2 + n].decode("utf-8", "replace")
-
         if assigned:
             proto2 = create_proto({1: assigned, 2: access_token, 3: open_id, 4: device_id,
                                    5: 102000007, 6: 4, 7: 1, 9: "guest", 13: 1,
@@ -887,7 +626,6 @@ def _register_global_direct(reg, password, name):
             parsed_r2 = decode_response_proto(r2.content or b"")
             if isinstance(parsed_r2, dict) and parsed_r2.get(3) and str(parsed_r2.get(3)).isdigit():
                 reg_acc_id = str(parsed_r2[3])
-
         if reg_acc_id:
             try:
                 nc_body = aes_encrypt(create_proto({1: int(reg_acc_id), 2: 1, 3: 3}), REGISTER_AES_KEY, REGISTER_AES_IV)
@@ -895,12 +633,10 @@ def _register_global_direct(reg, password, name):
                 nch["X-GA-SV"] = str(int(time.time())); apply_ip_headers(nch, client_ip)
                 session.post(f"{used_mbase}/ChooseNewbieChoice", headers=nch, data=nc_body, timeout=REQ_TIMEOUT, verify=False)
             except Exception: pass
-
         return uid, device_id, (assigned or name), reg_acc_id, used_mbase, access_token, open_id
     finally:
         try: session.close()
         except Exception: pass
-
 
 def _parse_majorlogin_body(body):
     if not body or len(body) < 20: raise RuntimeError("MajorLogin empty body")
@@ -938,7 +674,6 @@ def _parse_majorlogin_body(body):
     return {"account_id": str(acc_id), "lock_region": lock, "jwt": token,
             "server_url": server_url, "server_time": server_time}
 
-
 def _post_majorlogin(session, access_token, open_id, lang, reg, client_ip, device_id, preferred_mbase=None):
     login_reg = LOGIN_REGION_OVERRIDES.get(reg, reg)
     login_lang = _lang_for(login_reg) if login_reg != reg else lang
@@ -969,7 +704,6 @@ def _post_majorlogin(session, access_token, open_id, lang, reg, client_ip, devic
             last_err = f"MajorLogin[{prof}@{mbase}] HTTP {r.status_code}: {txt}"
     raise RuntimeError(last_err)
 
-
 def _post_choose_region(session, jwt, region, client_ip, mbase=None):
     region = str(region or "ID").upper(); reg = _CHOOSE_ALIASES.get(region, region)
     cbase = (mbase or region_server(region)).rstrip("/")
@@ -983,7 +717,6 @@ def _post_choose_region(session, jwt, region, client_ip, mbase=None):
     r = session.post(f"{cbase}/ChooseRegion", data=body, headers=h, timeout=REQ_TIMEOUT, verify=False)
     if r.status_code != 200: raise RuntimeError(f"ChooseRegion HTTP {r.status_code}")
     return True
-
 
 def _majorlogin_lock(access_token, open_id, lang, reg, device_id, preferred_mbase=None, client_ip=None, bind_region=None):
     session = _make_session()
@@ -1003,7 +736,6 @@ def _majorlogin_lock(access_token, open_id, lang, reg, device_id, preferred_mbas
     finally:
         try: session.close()
         except Exception: pass
-
 
 def _post_getlogindata(jwt, open_id, lang, reg, device_id, profile, client_ip=None, server_url=None):
     login_reg = LOGIN_REGION_OVERRIDES.get(reg, reg)
@@ -1041,7 +773,6 @@ def _post_getlogindata(jwt, open_id, lang, reg, device_id, profile, client_ip=No
     finally:
         try: session.close()
         except Exception: pass
-
 
 # ==================== GARENA CLIENT ====================
 class GarenaClient:
@@ -1133,27 +864,28 @@ class GarenaClient:
         ok, _d, _s, _r = self.post_endpoint("/ChooseGameBagShow", {1: str(bag_id)}, jwt, server_url, region=region)
         return ok
 
+# ==================== ACCOUNT CREATOR ====================
+def create_guest_account(region="BD", name_prefix="ALONE", active_mode=True, bio_text=None,
+                         idx=0, total=0, logger=None):
+    def log(step, msg):
+        if logger: logger(step, msg)
 
-# ==================== ACCOUNT CREATOR (LIVE STEP + DIFFERENT COLORS) ====================
-def create_guest_account(region="BD", name_prefix="ALONE", active_mode=True, bio_text=None, idx=0, total=0):
     reg = str(region or "BD").upper()
     lang = _lang_for(reg)
     password = generate_64hex_password()
     name = generate_random_name(name_prefix or Config.NICK_PREFIX)
     tag = f"#{idx}/{total}" if total else ""
 
-    # LIVE REGISTER (red)
-    print_step_live("REGISTER", f"{tag} {reg} | {name} | pass={password[:12]}...")
+    log("REGISTER", f"{tag} {reg} | {name} | pass={password[:12]}...")
     uid, device_id, assigned_name, reg_acc_id, used_mbase, access_token, open_id = _register_global_direct(reg, password, name)
-    print_step_live("REGISTER", f"{tag} UID={uid} ✓")
+    log("REGISTER", f"{tag} UID={uid} ✓")
 
-    # LIVE MAJORLOGIN (green)
-    print_step_live("MAJORLOGIN", f"{tag} UID={uid} -> MajorLogin...")
+    log("MAJORLOGIN", f"{tag} UID={uid} -> MajorLogin...")
     ml_info, mip, used_prof = _majorlogin_lock(access_token, open_id, lang, reg, device_id,
                                                preferred_mbase=used_mbase, bind_region=reg)
     acc_id = ml_info["account_id"] or reg_acc_id or ""
     mjwt = ml_info["jwt"]; lock = ml_info["lock_region"] or reg; client_url = region_client(reg)
-    print_step_live("MAJORLOGIN", f"{tag} account_id={acc_id} | lock={lock} | profile={used_prof} ✓")
+    log("MAJORLOGIN", f"{tag} account_id={acc_id} | lock={lock} | profile={used_prof} ✓")
 
     _save_device_entry(uid, device_id, mip)
     _save_device_entry(open_id, device_id, mip)
@@ -1161,7 +893,7 @@ def create_guest_account(region="BD", name_prefix="ALONE", active_mode=True, bio
     level = 1; exp = 0; final_nick = assigned_name or name
 
     if active_mode:
-        print_step_live("LOGINDATA", f"{tag} GetLoginData (ID={acc_id})...")
+        log("LOGINDATA", f"{tag} GetLoginData (ID={acc_id})...")
         try:
             ld = _post_getlogindata(mjwt, open_id, lang, reg, device_id, used_prof,
                                     client_ip=mip, server_url=ml_info.get("server_url") or client_url)
@@ -1169,34 +901,32 @@ def create_guest_account(region="BD", name_prefix="ALONE", active_mode=True, bio
             if ld.get("account_id"): acc_id = ld["account_id"]
             if ld.get("nickname"): final_nick = ld["nickname"]
             level = ld.get("level", 2); exp = ld.get("exp", 48)
-            print_step_live("LOGINDATA", f"{tag} level={level} nick={final_nick} ✓")
+            log("LOGINDATA", f"{tag} level={level} nick={final_nick} ✓")
         except Exception as e:
-            print_step_live("LOGINDATA", f"{tag} note: {str(e)[:80]}")
+            log("LOGINDATA", f"{tag} note: {str(e)[:80]}")
             level = 2; exp = 48
 
-    # LIVE BIO (yellow)
-    print_step_live("BIO", f"{tag} Setting bio...")
+    log("BIO", f"{tag} Setting bio...")
     equip_client = GarenaClient(client_ip=mip)
     try:
         bio_ok, bio_applied = equip_client.change_bio(mjwt, client_url, region=reg, bio_text=bio_text)
-        print_step_live("BIO", f"{tag} {'OK' if bio_ok else 'FAILED'}")
+        log("BIO", f"{tag} {'OK' if bio_ok else 'FAILED'}")
 
-        # LIVE EQUIP (magenta) — 7 steps
-        print_step_live("EQUIP", f"{tag} Starting 7-step equip...")
+        log("EQUIP", f"{tag} Starting 7-step equip...")
         emote_ok, emote_id = equip_client.choose_emote(mjwt, client_url, region=reg)
-        print_step_live("EQUIP", f"{tag} [1/7] Emote {'✓' if emote_ok else '✗'}")
+        log("EQUIP", f"{tag} [1/7] Emote {'✓' if emote_ok else '✗'}")
         newbie_ok = equip_client.give_account_newbie_roles(mjwt, client_url, region=reg)
-        print_step_live("EQUIP", f"{tag} [2/7] NewbieRole {'✓' if newbie_ok else '✗'}")
+        log("EQUIP", f"{tag} [2/7] NewbieRole {'✓' if newbie_ok else '✗'}")
         prof_ok = equip_client.claim_avatar_proficiency_award(mjwt, client_url, region=reg)
-        print_step_live("EQUIP", f"{tag} [3/7] Proficiency {'✓' if prof_ok else '✗'}")
+        log("EQUIP", f"{tag} [3/7] Proficiency {'✓' if prof_ok else '✗'}")
         avatar_ok, avatar_id = equip_client.choose_head_pic(mjwt, client_url, region=reg)
-        print_step_live("EQUIP", f"{tag} [4/7] HeadPic {'✓' if avatar_ok else '✗'}")
+        log("EQUIP", f"{tag} [4/7] HeadPic {'✓' if avatar_ok else '✗'}")
         char_ok, char_id = equip_client.select_preset_loadout(mjwt, client_url, region=reg)
-        print_step_live("EQUIP", f"{tag} [5/7] Loadout {'✓' if char_ok else '✗'}")
+        log("EQUIP", f"{tag} [5/7] Loadout {'✓' if char_ok else '✗'}")
         signin_ok, bag_id = equip_client.claim_fresh_signin_rewards(mjwt, client_url, region=reg)
-        print_step_live("EQUIP", f"{tag} [6/7] Signin {'✓' if signin_ok else '✗'}")
+        log("EQUIP", f"{tag} [6/7] Signin {'✓' if signin_ok else '✗'}")
         bag_ok = equip_client.choose_game_bag_show(mjwt, client_url, bag_id, region=reg) if bag_id else False
-        print_step_live("EQUIP", f"{tag} [7/7] BagShow {'✓' if bag_ok else '✗'}")
+        log("EQUIP", f"{tag} [7/7] BagShow {'✓' if bag_ok else '✗'}")
         equip_res = {"bio": bio_applied if bio_ok else "", "bio_status": bio_ok,
                      "emote_id": emote_id, "avatar_id": avatar_id, "character_id": char_id,
                      "bag_id": bag_id,
@@ -1204,7 +934,7 @@ def create_guest_account(region="BD", name_prefix="ALONE", active_mode=True, bio
                                       "proficiency_award": prof_ok, "avatar": avatar_ok,
                                       "character": char_ok, "signin_rewards": signin_ok, "bag_show": bag_ok}}
     except Exception as e:
-        print_step_live("EQUIP", f"{tag} note: {str(e)[:80]}")
+        log("EQUIP", f"{tag} note: {str(e)[:80]}")
         equip_res = {"bio": "", "bio_status": False, "emote_id": Config.EMOTE_ID,
                      "avatar_id": Config.AVATAR_ID, "character_id": Config.CHARACTER_ID,
                      "bag_id": "", "equip_status": {}}
@@ -1227,26 +957,27 @@ def create_guest_account(region="BD", name_prefix="ALONE", active_mode=True, bio
             "emote_id": equip_res.get("emote_id"), "bag_id": equip_res.get("bag_id", ""),
             "equip_status": equip_res.get("equip_status", {})}
 
-
-# ==================== BATCH GENERATION ====================
-def generate_batch(count, region, prefix, workers, active_mode=True, bio_text=None):
+# ==================== BATCH GENERATION (with event queue) ====================
+def generate_batch(count, region, prefix, workers, active_mode=True, bio_text=None, emit=None):
     results = []; res_lock = threading.Lock(); start = time.time()
+    emit = emit or (lambda ev: None)
 
     def _slot(idx, reg):
         for attempt in range(1, MAX_RETRIES + 1):
             try:
                 acc = create_guest_account(region=reg, name_prefix=prefix, active_mode=active_mode,
-                                           bio_text=bio_text, idx=idx, total=count)
+                                           bio_text=bio_text, idx=idx, total=count,
+                                           logger=lambda s, m: emit({"type": "log", "step": s, "msg": m}))
                 _throttle_clear(); save_account_split(acc)
                 eq = acc.get("equip_status") or {}
                 eq_ok = sum(1 for v in eq.values() if v)
                 with res_lock:
                     results.append(acc); cur = len(results)
-                    print_success_box(acc, cur, count)
-                    print(f"{Colors.STEP_B['OK']}  Bio: {'OK' if acc.get('bio_status') else 'NO'} | Equip: {eq_ok}/{len(eq)} | Bag: {acc.get('bag_id') or '-'}{Colors.RESET}", flush=True)
+                emit({"type": "success", "acc": acc, "cur": cur, "total": count,
+                      "equip_ok": eq_ok, "equip_total": len(eq)})
                 return acc
             except Exception as e:
-                print_fail_box("?", f"gen #{idx}", str(e)[:120])
+                emit({"type": "fail", "idx": idx, "err": str(e)[:120]})
                 time.sleep(_throttle_pause(e) or 0.6)
         return None
 
@@ -1256,100 +987,112 @@ def generate_batch(count, region, prefix, workers, active_mode=True, bio_text=No
         for _ in as_completed(futs): pass
 
     elapsed = round(time.time() - start, 2)
-    print_summary(len(results), elapsed, ACCOUNTS_DIR)
+    emit({"type": "summary", "generated": len(results), "elapsed": elapsed,
+          "speed": round(len(results) / elapsed, 2) if elapsed > 0 else 0})
     return results
 
+# ==================== FLASK APP ====================
+app = Flask(__name__)
+app.config["JSON_SORT_KEYS"] = False
 
-# ==================== VIEW SAVED ACCOUNTS ====================
-def view_saved_accounts():
-    clear_screen(); display_banner()
-    cbprint("  📁 VIEW SAVED ACCOUNTS\n", color=Colors.MENU_B)
-    found = False; total = 0
+TEMPLATE_PATH = os.path.join(BASE_DIR, "index.html")
+
+def _load_template():
+    with open(TEMPLATE_PATH, "r", encoding="utf-8") as f:
+        return f.read()
+
+# Global event queue for SSE
+_SSE_QUEUE = queue.Queue()
+_SSE_LOCK = threading.Lock()
+_GEN_RUNNING = False
+
+def _emit_event(ev):
+    with _SSE_LOCK:
+        _SSE_QUEUE.put(ev)
+
+@app.route("/")
+def index():
+    return render_template_string(_load_template())
+
+@app.route("/api/generate", methods=["POST"])
+def api_generate():
+    global _GEN_RUNNING
+    if _GEN_RUNNING:
+        return jsonify({"ok": False, "error": "Already running"}), 400
+    data = request.get_json(force=True)
+    try:
+        count = int(data.get("count", 1))
+        region = str(data.get("region", "BR")).upper()
+        prefix = str(data.get("prefix", "ALONE")).upper() or "ALONE"
+        workers = int(data.get("workers", 4))
+        active_mode = bool(data.get("active_mode", True))
+        bio_text = data.get("bio_text") or None
+        if count <= 0: raise ValueError("count > 0 required")
+        if workers <= 0: raise ValueError("workers > 0 required")
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
+
+    def runner():
+        global _GEN_RUNNING
+        _GEN_RUNNING = True
+        try:
+            _emit_event({"type": "start", "region": region, "count": count, "prefix": prefix, "workers": workers})
+            if region == "ALL":
+                per = count // len(ALL_SERVERS); rem = count % len(ALL_SERVERS)
+                total_done = 0
+                for i, r in enumerate(ALL_SERVERS):
+                    c = per + (1 if i < rem else 0)
+                    if c > 0:
+                        _emit_event({"type": "region_start", "region": r, "count": c})
+                        generate_batch(c, r, prefix, workers, active_mode, bio_text, emit=_emit_event)
+                        total_done += c
+            else:
+                generate_batch(count, region, prefix, workers, active_mode, bio_text, emit=_emit_event)
+        except Exception as e:
+            _emit_event({"type": "error", "err": str(e)})
+        finally:
+            _GEN_RUNNING = False
+            _emit_event({"type": "done"})
+
+    threading.Thread(target=runner, daemon=True).start()
+    return jsonify({"ok": True})
+
+@app.route("/api/stream")
+def api_stream():
+    def event_stream():
+        while True:
+            try:
+                ev = _SSE_QUEUE.get(timeout=30)
+                yield f"data: {json.dumps(ev)}\n\n"
+                if ev.get("type") == "done":
+                    break
+            except queue.Empty:
+                yield ": keepalive\n\n"
+    return Response(event_stream(), mimetype="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+@app.route("/api/accounts")
+def api_accounts():
+    out = []
     for fname in sorted(os.listdir(ACCOUNTS_DIR)):
         if not fname.startswith("Accounts-") or not fname.endswith(".json"): continue
         path = os.path.join(ACCOUNTS_DIR, fname)
         region = fname.replace("Accounts-", "").replace(".json", "")
         try:
             with open(path, "r", encoding="utf-8") as f: accs = json.load(f)
-            if not isinstance(accs, list) or not accs: continue
-            found = True; total += len(accs)
-            cbprint(f"\n🌍 Region: {region}  ({len(accs)} accounts)", color=Colors.MENU_B)
-            cprint("─" * 64, color=Colors.MENU)
-            for i, a in enumerate(accs, 1):
-                cprint(f"  {i:>3}. UID: {a.get('uid','?')}", color=Colors.MENU)
-                cprint(f"       Pass: {a.get('password','?')}", color=Colors.MENU)
-                cprint(f"       ID: {a.get('account_id','?')} | Nick: {a.get('nickname','?')}", color=Colors.MENU)
-                cprint(f"       Region: {a.get('region','?')} | Created: {a.get('created_at','?')}", color=Colors.MENU)
-        except Exception as e:
-            print_error(f"Error reading {fname}: {e}")
-    if not found: print_warning("No saved accounts found yet.")
-    else: cbprint(f"\n📊 TOTAL: {total} accounts", color=Colors.MENU_B)
-    print_prompt("\n▶ Press Enter to continue...")
+            if isinstance(accs, list):
+                out.append({"region": region, "accounts": accs})
+        except Exception:
+            pass
+    return jsonify({"ok": True, "data": out})
 
-
-# ==================== GENERATE FLOW ====================
-def generate_flow():
-    clear_screen(); display_banner()
-    cbprint("  🚀 GENERATE NEW ACCOUNTS\n", color=Colors.MENU_B)
-
-    region = print_prompt("🌍 Enter Region (BR/IND/BD/ID/TH/US/ALL):").strip().upper() or "BR"
-    nickname = print_prompt("👤 Enter Nickname Prefix (ALONE):").strip().upper() or "ALONE"
-
-    while True:
-        try:
-            count = int(print_prompt("🔢 Enter Count (exact number):").strip())
-            if count > 0: break
-        except ValueError: pass
-        print_error("Invalid count — enter a positive number.")
-
-    while True:
-        try:
-            workers = int(print_prompt("🧵 Enter Threads (4):").strip() or "4")
-            if workers > 0: break
-        except ValueError: pass
-        print_error("Invalid threads.")
-
-    clear_screen(); display_banner()
-    cbprint("  🚀 STARTING GENERATION — OWNER @AloneCodexs", color=Colors.MENU_B)
-    cprint("─" * 60, color=Colors.MENU)
-    cprint(f"  Region:  {region}", color=Colors.MENU)
-    cprint(f"  Prefix:  {nickname}", color=Colors.MENU)
-    cprint(f"  Count:   {count}", color=Colors.MENU)
-    cprint(f"  Threads: {workers}", color=Colors.MENU)
-    cprint(f"  Folder:  {ALONE_ROOT}", color=Colors.MENU)
-    cprint("─" * 60 + "\n", color=Colors.MENU)
-
-    if region == "ALL":
-        per = count // len(ALL_SERVERS); rem = count % len(ALL_SERVERS)
-        for i, r in enumerate(ALL_SERVERS):
-            c = per + (1 if i < rem else 0)
-            if c > 0: generate_batch(c, r, nickname, workers)
-    else:
-        generate_batch(count, region, nickname, workers)
-
-    print_prompt("\n▶ Press Enter to return to menu...")
-
-
-# ==================== MAIN ====================
-def main():
-    while True:
-        clear_screen(); display_banner(); print_menu()
-        try:
-            ch = print_prompt("🎯 Choose:").strip()
-            if ch == "1": generate_flow()
-            elif ch == "2": view_saved_accounts()
-            elif ch == "0": print_success("Bye!"); sys.exit(0)
-            else: print_error("Invalid choice"); time.sleep(1)
-        except KeyboardInterrupt:
-            print_success("Bye!"); sys.exit(0)
-
+@app.route("/api/status")
+def api_status():
+    return jsonify({"ok": True, "running": _GEN_RUNNING})
 
 if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        print_success("Bye!"); sys.exit(0)
-    except Exception as e:
-        print_error(f"Fatal: {e}")
-        traceback.print_exc()
-        sys.exit(1)
+    print("=" * 60)
+    print("  ALONE CODEXS — WEB GENERATOR")
+    print("  Open: http://127.0.0.1:5000")
+    print("=" * 60)
+    app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
