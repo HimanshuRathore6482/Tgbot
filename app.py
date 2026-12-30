@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-ALONE CODEXS — WEB VERSION (Flask)
+ALONE CODEXS — WEB VERSION (Flask) — SMART PACING EDITION
 Original: gen.py (CLI) -> Converted to Web (2 files only)
 Owner: @AloneCodexs
 """
@@ -35,7 +35,7 @@ for _d in (ALONE_ROOT, ACCOUNTS_DIR, EQUIPPED_DIR):
 
 _FILE_LOCK = threading.Lock()
 REQ_TIMEOUT = (5, 10)
-MAX_RETRIES = 3
+MAX_RETRIES = 8  # badhaya
 
 # ==================== CONFIG ====================
 class Config:
@@ -221,36 +221,66 @@ def apply_ip_headers(headers, client_ip):
     headers["Client-IP"] = client_ip
     return headers
 
-# ==================== PACING ====================
+# ==================== SMART PACING ENGINE ====================
 _REG_GATE_LOCK = threading.Lock()
 _REG_LAST_TS = 0.0
-_REG_MIN_GAP = 1.2
+_REG_MIN_GAP = 2.5          # base gap, auto-adjust hoga
+_REG_BASE_GAP = 2.5
+_REG_MAX_GAP = 12.0
 _THROTTLE_N = 0
 _THROTTLE_LOCK = threading.Lock()
 _WORKING_LOGIN_PROFILE = {}
 _PROFILE_LOCK = threading.Lock()
 
 def _register_gate():
+    """Global registration pacing — saare threads ek saath API pe nahi girenge."""
     global _REG_LAST_TS
     while True:
         with _REG_GATE_LOCK:
             now = time.time()
             wait = _REG_LAST_TS + _REG_MIN_GAP - now
             if wait <= 0:
-                _REG_LAST_TS = now; return
-        time.sleep(min(wait, 0.25))
+                _REG_LAST_TS = now
+                return
+            sleep_for = min(wait, 0.25)
+        time.sleep(sleep_for)
+
+def _on_429_seen():
+    """429 aaya to gap badha do (auto-throttle)."""
+    global _REG_MIN_GAP
+    with _REG_GATE_LOCK:
+        if _REG_MIN_GAP < _REG_MAX_GAP:
+            _REG_MIN_GAP = min(_REG_MAX_GAP, _REG_MIN_GAP * 1.35)
+            return True
+    return False
+
+def _on_success_relax():
+    """Success pe gap gradually kam karo."""
+    global _REG_MIN_GAP
+    with _REG_GATE_LOCK:
+        if _REG_MIN_GAP > _REG_BASE_GAP:
+            _REG_MIN_GAP = max(_REG_BASE_GAP, _REG_MIN_GAP * 0.92)
 
 def _throttle_pause(err):
+    """Error ke hisaab se backoff + jitter."""
     global _THROTTLE_N
     txt = str(err)
-    if "429" not in txt and "rate limited" not in txt.lower(): return 0.0
+    is_rate = ("429" in txt) or ("rate limited" in txt.lower()) or ("too many requests" in txt.lower())
+    if not is_rate:
+        # non-429 pe chota random jitter
+        return random.uniform(0.4, 1.2)
     with _THROTTLE_LOCK:
-        _THROTTLE_N += 1; n = _THROTTLE_N
-    return min(2.0 * (2 ** (n - 1)), 10.0)
+        _THROTTLE_N += 1
+        n = _THROTTLE_N
+    # exp backoff: 2, 4, 8, 12... + jitter
+    base = min(2.0 * (2 ** (n - 1)), 12.0)
+    jitter = random.uniform(0.5, 2.0)
+    return base + jitter
 
 def _throttle_clear():
     global _THROTTLE_N
-    with _THROTTLE_LOCK: _THROTTLE_N = 0
+    with _THROTTLE_LOCK:
+        _THROTTLE_N = 0
 
 # ==================== CRYPTO & PROTOBUF ====================
 def sign(payload): return hmac.new(API_KEY.encode(), payload.encode(), hashlib.sha256).hexdigest()
@@ -553,19 +583,35 @@ def _register_global_direct(reg, password, name):
     reg = str(reg or "BD").upper()
     ip_reg = LOGIN_REGION_OVERRIDES.get(reg, reg)
     lang = _lang_for(ip_reg); client_ip = region_client_ip(ip_reg)
+
+    # per-thread small jitter so sab ek saath na maare
+    time.sleep(random.uniform(0.0, 0.8))
     _register_gate()
+
     session = _make_session()
     try:
         reg_payload = json.dumps({"app_id": APP_ID, "client_type": 2, "password": password, "source": 2}, separators=(",", ":"))
         h = dict(REG_HEADERS); h["User-Agent"] = ua(ip_reg); h["Cookie"] = random.choice(COOKIE_POOL)
         h["Authorization"] = f"Signature {sign(reg_payload)}"; apply_ip_headers(h, client_ip)
         r = _oauth_post(session, "/api/v2/oauth/guest:register", h, reg_payload)
-        if r.status_code == 429: time.sleep(1.0); raise RuntimeError("rate limited (429)")
-        if r.status_code != 200: raise RuntimeError(f"guest:register HTTP {r.status_code}")
+
+        if r.status_code == 429:
+            _on_429_seen()
+            time.sleep(1.0)
+            raise RuntimeError("rate limited (429)")
+
+        if r.status_code != 200:
+            raise RuntimeError(f"guest:register HTTP {r.status_code}")
+
         j = r.json()
-        if j.get("code") != 0: raise RuntimeError(f"guest:register api_{j.get('code')}")
+        if j.get("code") != 0:
+            raise RuntimeError(f"guest:register api_{j.get('code')}")
+
         uid = str(j["data"]["uid"])
-        time.sleep(random.uniform(0.1, 0.25))
+        _on_success_relax()
+
+        time.sleep(random.uniform(0.15, 0.35))
+
         hx = "0123456789abcdef"
         device_id = ("02-" + "".join(random.choice(hx) for _ in range(8)) + "-" +
                      "".join(random.choice(hx) for _ in range(4)) + "-" +
@@ -578,17 +624,28 @@ def _register_global_direct(reg, password, name):
         th = dict(h); th["Authorization"] = f"Signature {sign(tok_payload)}"; th["Cookie"] = random.choice(COOKIE_POOL)
         apply_ip_headers(th, client_ip)
         r = _oauth_post(session, "/api/v2/oauth/guest/token:grant", th, tok_payload)
-        if r.status_code != 200: raise RuntimeError(f"token:grant HTTP {r.status_code}")
+        if r.status_code == 429:
+            _on_429_seen()
+            time.sleep(1.0)
+            raise RuntimeError("rate limited (429) token:grant")
+        if r.status_code != 200:
+            raise RuntimeError(f"token:grant HTTP {r.status_code}")
+
         j = r.json()
-        if j.get("code") != 0: raise RuntimeError(f"token:grant api_{j.get('code')}")
+        if j.get("code") != 0:
+            raise RuntimeError(f"token:grant api_{j.get('code')}")
+
         access_token = j["data"]["access_token"]; open_id = j["data"]["open_id"]
-        time.sleep(random.uniform(0.1, 0.25))
+        time.sleep(random.uniform(0.15, 0.35))
+
         proto = create_proto({1: name, 2: access_token, 3: open_id, 4: device_id,
                               5: 102000007, 6: 4, 7: 1, 9: "guest", 13: 1,
                               14: field14(open_id), 15: lang, 16: 1, 22: FIELD_22})
+
         reg_servers = []
         for s_url in (region_server(ip_reg), region_urls(ip_reg).get("fallback_server", "").rstrip("/")):
             if s_url and s_url not in reg_servers: reg_servers.append(s_url)
+
         r = None; used_mbase = reg_servers[0]; last_reg_err = "MajorRegister failed"
         for mbase in reg_servers:
             mh = dict(MAJOR_HEADERS); mh["Host"] = mbase.split("//", 1)[-1].split("/", 1)[0]
@@ -598,13 +655,23 @@ def _register_global_direct(reg, password, name):
                 resp_try = session.post(f"{mbase}/MajorRegister", headers=mh,
                                         data=aes_encrypt(proto, REGISTER_AES_KEY, REGISTER_AES_IV),
                                         timeout=REQ_TIMEOUT, verify=False)
-                if resp_try.status_code == 200: r = resp_try; used_mbase = mbase; break
+                if resp_try.status_code == 200:
+                    r = resp_try; used_mbase = mbase; break
+                if resp_try.status_code == 429:
+                    _on_429_seen()
+                    raise RuntimeError("rate limited (429) MajorRegister")
                 body_text = (resp_try.text or "")[:180]
-                if "dirty" in body_text.lower(): raise RuntimeError("dirty nickname rejected")
+                if "dirty" in body_text.lower():
+                    raise RuntimeError("dirty nickname rejected")
                 last_reg_err = f"MajorRegister[{mbase}] HTTP {resp_try.status_code}: {body_text}"
-            except RuntimeError: raise
-            except Exception as e: last_reg_err = f"MajorRegister[{mbase}] exc: {e}"
-        if r is None: raise RuntimeError(last_reg_err)
+            except RuntimeError:
+                raise
+            except Exception as e:
+                last_reg_err = f"MajorRegister[{mbase}] exc: {e}"
+
+        if r is None:
+            raise RuntimeError(last_reg_err)
+
         assigned = None; reg_acc_id = None; resp = r.content or b""
         parsed_r1 = decode_response_proto(resp)
         if isinstance(parsed_r1, dict):
@@ -612,6 +679,7 @@ def _register_global_direct(reg, password, name):
             if isinstance(parsed_r1.get(9), str) and parsed_r1.get(9): assigned = parsed_r1[9]
         if not assigned and resp[:1] == b"\x4a" and len(resp) >= 2:
             n = resp[1]; assigned = resp[2:2 + n].decode("utf-8", "replace")
+
         if assigned:
             proto2 = create_proto({1: assigned, 2: access_token, 3: open_id, 4: device_id,
                                    5: 102000007, 6: 4, 7: 1, 9: "guest", 13: 1,
@@ -622,17 +690,24 @@ def _register_global_direct(reg, password, name):
             r2 = session.post(f"{used_mbase}/MajorRegister", headers=mh,
                               data=aes_encrypt(proto2, REGISTER_AES_KEY, REGISTER_AES_IV),
                               timeout=REQ_TIMEOUT, verify=False)
-            if r2.status_code != 200: raise RuntimeError(f"MajorRegister confirm HTTP {r2.status_code}")
+            if r2.status_code == 429:
+                _on_429_seen()
+                raise RuntimeError("rate limited (429) MajorRegister confirm")
+            if r2.status_code != 200:
+                raise RuntimeError(f"MajorRegister confirm HTTP {r2.status_code}")
             parsed_r2 = decode_response_proto(r2.content or b"")
             if isinstance(parsed_r2, dict) and parsed_r2.get(3) and str(parsed_r2.get(3)).isdigit():
                 reg_acc_id = str(parsed_r2[3])
+
         if reg_acc_id:
             try:
                 nc_body = aes_encrypt(create_proto({1: int(reg_acc_id), 2: 1, 3: 3}), REGISTER_AES_KEY, REGISTER_AES_IV)
                 nch = dict(MAJOR_HEADERS); nch["Host"] = used_mbase.split("//", 1)[-1].split("/", 1)[0]
                 nch["X-GA-SV"] = str(int(time.time())); apply_ip_headers(nch, client_ip)
                 session.post(f"{used_mbase}/ChooseNewbieChoice", headers=nch, data=nc_body, timeout=REQ_TIMEOUT, verify=False)
-            except Exception: pass
+            except Exception:
+                pass
+
         return uid, device_id, (assigned or name), reg_acc_id, used_mbase, access_token, open_id
     finally:
         try: session.close()
@@ -700,6 +775,11 @@ def _post_majorlogin(session, access_token, open_id, lang, reg, client_ip, devic
                 info = _parse_majorlogin_body(r.content)
                 with _PROFILE_LOCK: _WORKING_LOGIN_PROFILE[grp] = prof
                 return info, prof, mbase
+            if r.status_code == 429:
+                _on_429_seen()
+                last_err = "rate limited (429) MajorLogin"
+                time.sleep(random.uniform(1.5, 3.0))
+                continue
             txt = (r.text or "")[:140]
             last_err = f"MajorLogin[{prof}@{mbase}] HTTP {r.status_code}: {txt}"
     raise RuntimeError(last_err)
@@ -715,6 +795,10 @@ def _post_choose_region(session, jwt, region, client_ip, mbase=None):
          "ReleaseVersion": RELEASE_VERSION}
     apply_ip_headers(h, client_ip)
     r = session.post(f"{cbase}/ChooseRegion", data=body, headers=h, timeout=REQ_TIMEOUT, verify=False)
+    if r.status_code == 429:
+        _on_429_seen()
+        time.sleep(random.uniform(1.0, 2.0))
+        raise RuntimeError("rate limited (429) ChooseRegion")
     if r.status_code != 200: raise RuntimeError(f"ChooseRegion HTTP {r.status_code}")
     return True
 
@@ -768,6 +852,11 @@ def _post_getlogindata(jwt, open_id, lang, reg, device_id, profile, client_ip=No
                         "nickname": str(dec.get(4)) if dec.get(4) else None,
                         "level": int(dec.get(6)) if str(dec.get(6, "")).isdigit() else 2,
                         "exp": int(dec.get(7)) if str(dec.get(7, "")).isdigit() else 48}
+            if r.status_code == 429:
+                _on_429_seen()
+                last_err = f"GetLoginData[{cbase}] rate limited (429)"
+                time.sleep(random.uniform(1.0, 2.5))
+                continue
             last_err = f"GetLoginData[{cbase}] HTTP {r.status_code}"
         raise RuntimeError(last_err)
     finally:
@@ -803,7 +892,7 @@ class GarenaClient:
             return r.status_code, r.content
         except Exception: return 0, b""
 
-    def post_endpoint(self, endpoint, fields, jwt, server_url, region="BD", retries=2):
+    def post_endpoint(self, endpoint, fields, jwt, server_url, region="BD", retries=3):
         if not jwt: return False, None, 0, b""
         path = endpoint if endpoint.startswith("/") else f"/{endpoint}"
         body = aes_encrypt(create_proto(fields), REGISTER_AES_KEY, REGISTER_AES_IV)
@@ -813,7 +902,11 @@ class GarenaClient:
                 st, raw = self.client_call(path, body, jwt, base)
                 last_status, last_raw = st, raw
                 if st == 200: return True, decode_response_proto(raw), st, raw
-                if attempt < retries: time.sleep(0.15 * attempt)
+                if st == 429:
+                    _on_429_seen()
+                    time.sleep(random.uniform(1.0, 2.5) * attempt)
+                    continue
+                if attempt < retries: time.sleep(0.15 * attempt + random.uniform(0.0, 0.2))
         return False, None, last_status, last_raw
 
     def change_bio(self, jwt, server_url, region="BD", bio_text=None):
@@ -957,10 +1050,15 @@ def create_guest_account(region="BD", name_prefix="ALONE", active_mode=True, bio
             "emote_id": equip_res.get("emote_id"), "bag_id": equip_res.get("bag_id", ""),
             "equip_status": equip_res.get("equip_status", {})}
 
-# ==================== BATCH GENERATION (with event queue) ====================
+# ==================== BATCH GENERATION ====================
 def generate_batch(count, region, prefix, workers, active_mode=True, bio_text=None, emit=None):
     results = []; res_lock = threading.Lock(); start = time.time()
     emit = emit or (lambda ev: None)
+
+    # Threads clamp — 100 aaye to bhi actual 8-12 hi chalenge (flood prevent)
+    actual_workers = max(1, min(int(workers), 10, count))
+    if actual_workers != workers:
+        emit({"type": "log", "step": "SYS", "msg": f"Threads clamped: {workers} → {actual_workers} (flood prevent)"})
 
     def _slot(idx, reg):
         for attempt in range(1, MAX_RETRIES + 1):
@@ -977,12 +1075,20 @@ def generate_batch(count, region, prefix, workers, active_mode=True, bio_text=No
                       "equip_ok": eq_ok, "equip_total": len(eq)})
                 return acc
             except Exception as e:
-                emit({"type": "fail", "idx": idx, "err": str(e)[:120]})
-                time.sleep(_throttle_pause(e) or 0.6)
+                err_s = str(e)
+                is_rate = ("429" in err_s) or ("rate limited" in err_s.lower())
+                if attempt < MAX_RETRIES:
+                    pause = _throttle_pause(err_s)
+                    emit({"type": "log", "step": "SYS",
+                          "msg": f"Slot #{idx} retry {attempt}/{MAX_RETRIES} in {pause:.1f}s ({err_s[:60]})"})
+                    time.sleep(pause)
+                else:
+                    emit({"type": "fail", "idx": idx, "err": err_s[:120]})
+                    time.sleep(_throttle_pause(err_s) or 0.6)
         return None
 
     targets = [region.upper()] * count
-    with ThreadPoolExecutor(max_workers=max(1, min(workers, count))) as pool:
+    with ThreadPoolExecutor(max_workers=actual_workers) as pool:
         futs = [pool.submit(_slot, i + 1, reg) for i, reg in enumerate(targets)]
         for _ in as_completed(futs): pass
 
@@ -1001,7 +1107,6 @@ def _load_template():
     with open(TEMPLATE_PATH, "r", encoding="utf-8") as f:
         return f.read()
 
-# Global event queue for SSE
 _SSE_QUEUE = queue.Queue()
 _SSE_LOCK = threading.Lock()
 _GEN_RUNNING = False
@@ -1039,13 +1144,11 @@ def api_generate():
             _emit_event({"type": "start", "region": region, "count": count, "prefix": prefix, "workers": workers})
             if region == "ALL":
                 per = count // len(ALL_SERVERS); rem = count % len(ALL_SERVERS)
-                total_done = 0
                 for i, r in enumerate(ALL_SERVERS):
                     c = per + (1 if i < rem else 0)
                     if c > 0:
                         _emit_event({"type": "region_start", "region": r, "count": c})
                         generate_batch(c, r, prefix, workers, active_mode, bio_text, emit=_emit_event)
-                        total_done += c
             else:
                 generate_batch(count, region, prefix, workers, active_mode, bio_text, emit=_emit_event)
         except Exception as e:
@@ -1092,7 +1195,7 @@ def api_status():
 
 if __name__ == "__main__":
     print("=" * 60)
-    print("  ALONE CODEXS — WEB GENERATOR")
+    print("  ALONE CODEXS — WEB GENERATOR (SMART PACING)")
     print("  Open: http://127.0.0.1:5000")
     print("=" * 60)
     app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
